@@ -1,4 +1,6 @@
 node_modules/
 main.js
+build/
+CONTEXT.md
 *.map
 .DS_Store
