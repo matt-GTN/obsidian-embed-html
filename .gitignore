@@ -1,6 +1,5 @@
 node_modules/
-main.js
-build/
+/main.js
 CONTEXT.md
 *.map
 .DS_Store
