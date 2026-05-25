@@ -1,4 +1,4 @@
-import { Component, FileView, MarkdownRenderChild, Plugin, TFile, WorkspaceLeaf } from "obsidian";
+import { Component, FileView, MarkdownRenderChild, normalizePath, Plugin, TFile, WorkspaceLeaf } from "obsidian";
 
 const HTML_EXTENSION = "html";
 const HTML_EMBED_VIEW_TYPE = "html-embed-view";
@@ -128,8 +128,9 @@ class HtmlFrameRenderer extends MarkdownRenderChild {
     window.addEventListener("resize", this.resizeHandler);
 
     const html = await this.plugin.app.vault.read(this.file);
-    this.iframe.srcdoc = html;
-    this.renderPrintFallback(html);
+    const preparedHtml = prepareHtmlForVaultResources(html, this.file, this.plugin);
+    this.iframe.srcdoc = preparedHtml;
+    this.renderPrintFallback(preparedHtml);
 
     this.resizeObserver = new ResizeObserver(this.resizeHandler);
     this.resizeObserver.observe(this.container);
@@ -240,6 +241,124 @@ function createPrintBaseStyle(): HTMLStyleElement {
     }
   `;
   return style;
+}
+
+function prepareHtmlForVaultResources(html: string, file: TFile, plugin: Plugin): string {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const basePath = getParentPath(file.path);
+  const resolveResourceUrl = (value: string) => resolveVaultResourceUrl(value, basePath, plugin);
+
+  rewriteUrlAttribute(doc, "img[src]", "src", resolveResourceUrl);
+  rewriteUrlAttribute(doc, "audio[src]", "src", resolveResourceUrl);
+  rewriteUrlAttribute(doc, "video[src]", "src", resolveResourceUrl);
+  rewriteUrlAttribute(doc, "source[src]", "src", resolveResourceUrl);
+  rewriteUrlAttribute(doc, "track[src]", "src", resolveResourceUrl);
+  rewriteUrlAttribute(doc, "iframe[src]", "src", resolveResourceUrl);
+  rewriteUrlAttribute(doc, "embed[src]", "src", resolveResourceUrl);
+  rewriteUrlAttribute(doc, "object[data]", "data", resolveResourceUrl);
+  rewriteUrlAttribute(doc, "link[href]", "href", resolveResourceUrl);
+
+  for (const element of Array.from(doc.querySelectorAll<HTMLElement>("[srcset]"))) {
+    const srcset = element.getAttribute("srcset");
+    if (srcset) {
+      element.setAttribute("srcset", rewriteSrcset(srcset, resolveResourceUrl));
+    }
+  }
+
+  for (const element of Array.from(doc.querySelectorAll<HTMLElement>("[style]"))) {
+    const style = element.getAttribute("style");
+    if (style) {
+      element.setAttribute("style", rewriteCssUrls(style, resolveResourceUrl));
+    }
+  }
+
+  for (const style of Array.from(doc.querySelectorAll<HTMLStyleElement>("style"))) {
+    style.textContent = rewriteCssUrls(style.textContent ?? "", resolveResourceUrl);
+  }
+
+  return `<!doctype html>\n${doc.documentElement.outerHTML}`;
+}
+
+function rewriteUrlAttribute(
+  doc: Document,
+  selector: string,
+  attribute: string,
+  resolveResourceUrl: (value: string) => string
+) {
+  for (const element of Array.from(doc.querySelectorAll<HTMLElement>(selector))) {
+    const value = element.getAttribute(attribute);
+    if (value) {
+      element.setAttribute(attribute, resolveResourceUrl(value));
+    }
+  }
+}
+
+function rewriteSrcset(srcset: string, resolveResourceUrl: (value: string) => string): string {
+  return srcset
+    .split(",")
+    .map((candidate) => {
+      const trimmed = candidate.trim();
+      const match = trimmed.match(/^(\S+)(\s+.+)?$/);
+      if (!match) {
+        return candidate;
+      }
+
+      return `${resolveResourceUrl(match[1])}${match[2] ?? ""}`;
+    })
+    .join(", ");
+}
+
+function rewriteCssUrls(css: string, resolveResourceUrl: (value: string) => string): string {
+  return css.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"']*))\s*\)/g, (_match, doubleQuoted, singleQuoted, unquoted) => {
+    const rawValue = doubleQuoted ?? singleQuoted ?? unquoted ?? "";
+    const resolved = resolveResourceUrl(rawValue.trim());
+    return `url("${resolved.replace(/"/g, "%22")}")`;
+  });
+}
+
+function resolveVaultResourceUrl(value: string, basePath: string, plugin: Plugin): string {
+  const trimmed = value.trim();
+  if (!trimmed || isExternalOrSpecialUrl(trimmed)) {
+    return value;
+  }
+
+  const { path, suffix } = splitUrlSuffix(trimmed);
+  if (!path || isExternalOrSpecialUrl(path)) {
+    return value;
+  }
+
+  const vaultPath = normalizePath(path.startsWith("/") ? path.slice(1) : `${basePath}/${path}`);
+  const target = plugin.app.vault.getAbstractFileByPath(vaultPath);
+  if (!(target instanceof TFile)) {
+    return value;
+  }
+
+  return `${plugin.app.vault.getResourcePath(target)}${suffix}`;
+}
+
+function splitUrlSuffix(value: string): { path: string; suffix: string } {
+  const suffixIndex = value.search(/[?#]/);
+  if (suffixIndex === -1) {
+    return { path: value, suffix: "" };
+  }
+
+  return {
+    path: value.slice(0, suffixIndex),
+    suffix: value.slice(suffixIndex)
+  };
+}
+
+function isExternalOrSpecialUrl(value: string): boolean {
+  return (
+    value.startsWith("#") ||
+    value.startsWith("//") ||
+    /^[a-z][a-z0-9+.-]*:/i.test(value)
+  );
+}
+
+function getParentPath(path: string): string {
+  const index = path.lastIndexOf("/");
+  return index === -1 ? "" : path.slice(0, index);
 }
 
 function measureDocumentWidth(doc: Document): number {
